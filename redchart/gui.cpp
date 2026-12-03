@@ -74,6 +74,7 @@ struct ChartSeries {
 };
 ChartSeries series;
 int seriesGen = 0; // bumped on every load so the plot refits to new data
+std::string loadedPath;
 
 double TimeToUnixSeconds(const Time& t) {
     // CSV timestamps are UTC (the fetcher writes them with gmtime_r) and
@@ -117,7 +118,8 @@ std::string chartPath() {
 
 void getChart(){
    if (!csvLoaded) {
-       csvLoaded = csv.load(chartPath());
+       loadedPath = chartPath();
+       csvLoaded = csv.load(loadedPath);
        if (csvLoaded) rebuildSeries(); else series.clear();
    }
 };
@@ -128,7 +130,13 @@ namespace candlePlot {
 void PlotCandlestick(const char* label_id, const double* xs, const double* opens, const double* closes, const double* lows, const double* highs, int count, bool tooltip, float width_percent, ImVec4 bullCol, ImVec4 bearCol) {
 
     ImDrawList* draw_list = ImPlot::GetPlotDrawList();
-    double half_width = count > 1 ? (xs[1] - xs[0]) * width_percent : width_percent;
+    // Width from the smallest gap so weekends and holidays do not fatten every candle.
+    double min_gap = 0;
+    for (int i = 1; i < count; ++i) {
+        double g = xs[i] - xs[i - 1];
+        if (g > 0 && (min_gap == 0 || g < min_gap)) min_gap = g;
+    }
+    double half_width = min_gap > 0 ? min_gap * width_percent : width_percent;
 
     if (ImPlot::IsPlotHovered() && tooltip && count > 0) {
         // Snap to the nearest candle by time. Works for any interval, not
@@ -545,7 +553,7 @@ int main(int, char**)
             if (show_chart) {
                 ImGui::SetNextWindowSize(ImVec2(900, 560), ImGuiCond_FirstUseEver);
                 if (ImGui::Begin("Chart", &show_chart)) {
-                    ImGui::Text("Chart [%s] %s", ticker_buf, tf_buf);
+                    ImGui::Text("Chart [%s]", loadedPath.c_str());
                     if (!csvLoaded) {
                         ImGui::Text("No chart data loaded from %s", chartPath().c_str());
                     } else {
@@ -565,7 +573,8 @@ int main(int, char**)
                                     ImPlotAxisFlags_None,
                                     ImPlotAxisFlags_None);
                                 ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
-                                ImPlot::SetupAxisLimits(ImAxis_X1, xs.front(), xs.back(), ImPlotCond_Once);
+                                double pad = (xs.back() - xs.front()) / (xs.size() - 1);
+                                ImPlot::SetupAxisLimits(ImAxis_X1, xs.front() - pad, xs.back() + pad, ImPlotCond_Once);
                                 ImPlot::SetupAxisLimits(ImAxis_Y1,
                                     *std::min_element(lows.begin(), lows.end()),
                                     *std::max_element(highs.begin(), highs.end()),
