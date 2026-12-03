@@ -1,4 +1,5 @@
 #include "main.h"
+#include <filesystem>
 
 void printCfg(){
  cfg.load("red.cfg");
@@ -28,8 +29,11 @@ void printCsv(){
    std::string data = cfg.getStr("data");
    std::string results = cfg.getStr("results");
     
-   std::string csvPath; 
-   csvPath = (data+ticker+tf+".csv");
+   // Fetch writes the upper-case ticker; fall back to the configured case.
+   std::string upper = ticker;
+   transform(upper.begin(), upper.end(), upper.begin(), ::toupper);
+   std::string csvPath = data + upper + tf + ".csv";
+   if (!std::filesystem::exists(csvPath)) csvPath = data + ticker + tf + ".csv";
    csv.load(csvPath);
 };
 

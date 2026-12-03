@@ -93,15 +93,21 @@ FetchResult fetchTicker(const std::string& tickerIn,
     long period1 = now - span;
     long period2 = now;
 
+    CURL* curl = curl_easy_init();
+    if (!curl) { r.message = "curl init failed"; return r; }
+
+    // Symbols like ES=F, ^GSPC or BRK+B contain URL delimiters: encode them.
+    char* encTicker   = curl_easy_escape(curl, ticker.c_str(), 0);
+    char* encInterval = curl_easy_escape(curl, interval.c_str(), 0);
     std::ostringstream url;
-    url << "https://query1.finance.yahoo.com/v8/finance/chart/" << ticker
-        << "?interval=" << interval
+    url << "https://query1.finance.yahoo.com/v8/finance/chart/"
+        << (encTicker ? encTicker : "")
+        << "?interval=" << (encInterval ? encInterval : "")
         << "&period1=" << period1
         << "&period2=" << period2
         << "&includePrePost=false";
-
-    CURL* curl = curl_easy_init();
-    if (!curl) { r.message = "curl init failed"; return r; }
+    curl_free(encTicker);
+    curl_free(encInterval);
 
     std::string body;
     curl_easy_setopt(curl, CURLOPT_URL, url.str().c_str());
@@ -174,9 +180,12 @@ FetchResult fetchTicker(const std::string& tickerIn,
             rows.erase(rows.begin(), rows.end() - candleCount);
         }
 
-        std::ofstream out(outPath);
+        // Write to a temp file and rename it into place so a reader never
+        // sees a half-written CSV.
+        const std::string tmpPath = outPath + ".tmp";
+        std::ofstream out(tmpPath);
         if (!out.is_open()) {
-            r.message = "Cannot open output: " + outPath;
+            r.message = "Cannot open output: " + tmpPath;
             return r;
         }
         out << "Time\tOpen\tHigh\tLow\tClose\tVolume\n";
@@ -190,6 +199,11 @@ FetchResult fetchTicker(const std::string& tickerIn,
             out << row.v << '\n';
         }
         out.close();
+        if (!out || std::rename(tmpPath.c_str(), outPath.c_str()) != 0) {
+            std::remove(tmpPath.c_str());
+            r.message = "Cannot write output: " + outPath;
+            return r;
+        }
 
         r.success        = true;
         r.candlesWritten = static_cast<int>(rows.size());

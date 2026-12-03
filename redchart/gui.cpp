@@ -15,6 +15,10 @@
 #include <stdio.h>
 #include <ctime>
 #include <SDL3/SDL.h>
+#include <curl/curl.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
 #if defined(IMGUI_IMPL_OPENGL_ES2)
 #include <SDL3/SDL_opengles2.h>
 #else
@@ -28,6 +32,13 @@
 
 
 // pls dont use direct x....
+
+// Fetch worker state. The thread is joined before the next fetch and on exit.
+std::thread             fetch_thread;
+std::mutex              fetch_mtx;
+std::string             fetch_status;
+std::atomic<bool>       fetch_running{false};
+std::atomic<bool>       fetch_wrote{false};
 
 //cfg
 bool cfgLoaded = false;
@@ -50,73 +61,104 @@ std::tuple<std::string, std::string, std::string, std::string> getCfg()
     return { ticker, tf, data, results };
 }
 
-void getChart(){
-    if (!cfgLoaded) {
-         cfg.load(cfgPath);
-         cfgLoaded = true;
-    }
-   std::string ticker = cfg.getStr("ticker");
-   std::string tf = cfg.getStr("tf");
-   std::string data = cfg.getStr("data");
-   std::string results = cfg.getStr("results");
-    
-   std::string csvPath; 
-   csvPath = (data+ticker+tf+".csv");
-   if (!csvLoaded) {
-       csv.load(csvPath);
-       csvLoaded = true;
-    
-   }
+// Copies into a fixed buffer and always null-terminates.
+template <size_t N>
+void copyBuf(char (&dst)[N], const std::string& src) {
+    std::snprintf(dst, N, "%s", src.c_str());
+}
+
+// Sorted chart data, rebuilt only when a CSV is (re)loaded.
+struct ChartSeries {
+    std::vector<double> xs, opens, highs, lows, closes;
+    void clear() { xs.clear(); opens.clear(); highs.clear(); lows.clear(); closes.clear(); }
 };
+ChartSeries series;
+int seriesGen = 0; // bumped on every load so the plot refits to new data
+std::string loadedPath;
 
 double TimeToUnixSeconds(const Time& t) {
+    // CSV timestamps are UTC (the fetcher writes them with gmtime_r) and
+    // ImPlot formats the time axis in UTC, so convert with timegm, not mktime.
     std::tm tm{};
-    tm.tm_year = t.year - 1900; 
-    tm.tm_mon = t.month - 1;    
+    tm.tm_year = t.year - 1900;
+    tm.tm_mon = t.month - 1;
     tm.tm_mday = t.day;
     tm.tm_hour = t.hour;
     tm.tm_min = t.minute;
     tm.tm_sec = t.second;
-    tm.tm_isdst = -1;  
-
-    return static_cast<double>(std::mktime(&tm));
+    return static_cast<double>(timegm(&tm));
 }
 
-
-namespace candlePlot {template <typename T>
-int BinarySearch(const T* arr, int l, int r, T x) {
-    if (r >= l) {
-        int mid = l + (r - l) / 2;
-        if (arr[mid] == x)
-            return mid;
-        if (arr[mid] > x)
-            return BinarySearch(arr, l, mid - 1, x);
-        return BinarySearch(arr, mid + 1, r, x);
+void rebuildSeries() {
+    series.clear();
+    ++seriesGen;
+    std::vector<std::pair<Time, Candlestick>> sorted_chart(csv.Chart.begin(), csv.Chart.end());
+    std::sort(sorted_chart.begin(), sorted_chart.end(), [](const auto& a, const auto& b) {
+        const Time& t1 = a.first;
+        const Time& t2 = b.first;
+        return std::tie(t1.year, t1.month, t1.day, t1.hour, t1.minute, t1.second) < std::tie(t2.year, t2.month, t2.day, t2.hour, t2.minute, t2.second);
+    });
+    for (const auto& [time, candle] : sorted_chart) {
+        series.xs.push_back(TimeToUnixSeconds(time));
+        series.opens.push_back(candle.open);
+        series.highs.push_back(candle.high);
+        series.lows.push_back(candle.low);
+        series.closes.push_back(candle.close);
     }
-    return -1;
 }
+
+// Fetch always writes an upper-case ticker, so prefer that path and fall
+// back to the ticker exactly as configured (the bundled example is lower-case).
+std::string chartPath() {
+    auto [ticker, tf, data, results] = getCfg();
+    std::string upperPath = data + ticker + tf + ".csv";
+    if (std::filesystem::exists(upperPath)) return upperPath;
+    return data + cfg.getStr("ticker") + tf + ".csv";
+}
+
+void getChart(){
+   if (!csvLoaded) {
+       loadedPath = chartPath();
+       csvLoaded = csv.load(loadedPath);
+       if (csvLoaded) rebuildSeries(); else series.clear();
+   }
+};
+
+
+namespace candlePlot {
 
 void PlotCandlestick(const char* label_id, const double* xs, const double* opens, const double* closes, const double* lows, const double* highs, int count, bool tooltip, float width_percent, ImVec4 bullCol, ImVec4 bearCol) {
 
     ImDrawList* draw_list = ImPlot::GetPlotDrawList();
-    double half_width = count > 1 ? (xs[1] - xs[0]) * width_percent : width_percent;
+    // Width from the smallest gap so weekends and holidays do not fatten every candle.
+    double min_gap = 0;
+    for (int i = 1; i < count; ++i) {
+        double g = xs[i] - xs[i - 1];
+        if (g > 0 && (min_gap == 0 || g < min_gap)) min_gap = g;
+    }
+    double half_width = min_gap > 0 ? min_gap * width_percent : width_percent;
 
-    if (ImPlot::IsPlotHovered() && tooltip) {
-        ImPlotPoint mouse   = ImPlot::GetPlotMousePos();
-        mouse.x             = ImPlot::RoundTime(ImPlotTime::FromDouble(mouse.x), ImPlotTimeUnit_Day).ToDouble();
-        float  tool_l       = ImPlot::PlotToPixels(mouse.x - half_width * 1.5, mouse.y).x;
-        float  tool_r       = ImPlot::PlotToPixels(mouse.x + half_width * 1.5, mouse.y).x;
-        float  tool_t       = ImPlot::GetPlotPos().y;
-        float  tool_b       = tool_t + ImPlot::GetPlotSize().y;
-        ImPlot::PushPlotClipRect();
-        draw_list->AddRectFilled(ImVec2(tool_l, tool_t), ImVec2(tool_r, tool_b), IM_COL32(128,128,128,64));
-        ImPlot::PopPlotClipRect();
-        int idx = BinarySearch(xs, 0, count - 1, mouse.x);
+    if (ImPlot::IsPlotHovered() && tooltip && count > 0) {
+        // Snap to the nearest candle by time. Works for any interval, not
+        // just daily bars stamped at midnight.
+        ImPlotPoint mouse = ImPlot::GetPlotMousePos();
+        int idx = (int)(std::lower_bound(xs, xs + count, mouse.x) - xs);
+        if (idx == count || (idx > 0 && mouse.x - xs[idx - 1] < xs[idx] - mouse.x)) idx -= 1;
+        double bar = count > 1 ? (xs[count - 1] - xs[0]) / (count - 1) : 86400.0;
+        if (std::abs(mouse.x - xs[idx]) > bar) idx = -1;
         if (idx != -1) {
+            float  tool_l = ImPlot::PlotToPixels(xs[idx] - half_width * 1.5, mouse.y).x;
+            float  tool_r = ImPlot::PlotToPixels(xs[idx] + half_width * 1.5, mouse.y).x;
+            float  tool_t = ImPlot::GetPlotPos().y;
+            float  tool_b = tool_t + ImPlot::GetPlotSize().y;
+            ImPlot::PushPlotClipRect();
+            draw_list->AddRectFilled(ImVec2(tool_l, tool_t), ImVec2(tool_r, tool_b), IM_COL32(128,128,128,64));
+            ImPlot::PopPlotClipRect();
             ImGui::BeginTooltip();
-            char buff[32];
-            ImPlot::FormatDate(ImPlotTime::FromDouble(xs[idx]),buff,32,ImPlotDateFmt_DayMoYr,ImPlot::GetStyle().UseISO8601);
-            ImGui::Text("Day:   %s",  buff);
+            char buff[64];
+            ImPlot::FormatDateTime(ImPlotTime::FromDouble(xs[idx]), buff, sizeof(buff),
+                ImPlotDateTimeSpec(ImPlotDateFmt_DayMoYr, ImPlotTimeFmt_HrMin, true, ImPlot::GetStyle().UseISO8601));
+            ImGui::Text("Time:  %s UTC",  buff);
             ImGui::Text("Open:  $%.2f", opens[idx]);
             ImGui::Text("Close: $%.2f", closes[idx]);
             ImGui::Text("Low:   $%.2f", lows[idx]);
@@ -151,6 +193,9 @@ void PlotCandlestick(const char* label_id, const double* xs, const double* opens
 
 int main(int, char**)
 {
+    // libcurl must be initialised once on the main thread before any fetch thread uses it.
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+
     // Setup SDL
     // [If using SDL_MAIN_USE_CALLBACKS: all code below until the main loop starts would likely be your SDL_AppInit() function]
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
@@ -336,6 +381,13 @@ int main(int, char**)
             continue;
         }
 
+        // A finished fetch may have rewritten the CSV on disk: drop the cache
+        // so the next Load Chart (or the open chart) reads the new file.
+        if (fetch_wrote.exchange(false)) {
+            if (fetch_thread.joinable()) fetch_thread.join();
+            if (csvLoaded) { csvLoaded = false; getChart(); }
+        }
+
         // Start the Dear ImGui frame
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
@@ -357,10 +409,10 @@ int main(int, char**)
 
             if (ImGui::Button("Show Config")) {
                 auto [ticker, tf, data, results] = getCfg();
-                strncpy(ticker_buf, ticker.c_str(), sizeof(ticker_buf));
-                strncpy(tf_buf, tf.c_str(), sizeof(tf_buf));
-                strncpy(data_buf, data.c_str(), sizeof(data_buf));
-                strncpy(results_buf, results.c_str(), sizeof(results_buf));
+                copyBuf(ticker_buf, ticker);
+                copyBuf(tf_buf, tf);
+                copyBuf(data_buf, data);
+                copyBuf(results_buf, results);
                 ImGui::OpenPopup("Config Popup");
             }
 
@@ -424,10 +476,8 @@ int main(int, char**)
                                     break;
                                 }
                             }
-                            strncpy(ticker_buf, tk.c_str(), sizeof(ticker_buf)-1);
-                            ticker_buf[sizeof(ticker_buf)-1] = '\0';
-                            strncpy(tf_buf, tf.c_str(), sizeof(tf_buf)-1);
-                            tf_buf[sizeof(tf_buf)-1] = '\0';
+                            copyBuf(ticker_buf, tk);
+                            copyBuf(tf_buf, tf);
                             cfg.set("ticker", tk);
                             cfg.set("tf",     tf);
                             bool ok = cfg.save(cfgPath);
@@ -451,9 +501,6 @@ int main(int, char**)
                 static int  fetch_candles     = 300;
                 static int  fetch_tf_idx      = 7; // "1d"
                 static const char* tfs[]      = {"1m","2m","5m","15m","30m","60m","90m","1d","5d","1wk","1mo","3mo"};
-                static std::mutex        fetch_mtx;
-                static std::string       fetch_status;
-                static std::atomic<bool> fetch_running{false};
 
                 ImGui::InputText("Ticker##fetch", fetch_ticker, sizeof(fetch_ticker));
                 ImGui::Combo("Interval##fetch", &fetch_tf_idx, tfs, IM_ARRAYSIZE(tfs));
@@ -462,6 +509,7 @@ int main(int, char**)
                 bool disabled = fetch_running || fetch_ticker[0] == '\0';
                 if (disabled) ImGui::BeginDisabled();
                 if (ImGui::Button("Fetch##go")) {
+                    if (fetch_thread.joinable()) fetch_thread.join();
                     fetch_running = true;
                     {
                         std::lock_guard<std::mutex> lk(fetch_mtx);
@@ -473,14 +521,15 @@ int main(int, char**)
                     int         n   = fetch_candles;
                     std::transform(t.begin(), t.end(), t.begin(), ::toupper);
                     std::string out = data + t + iv + ".csv";
-                    std::thread([t, iv, n, out]() {
+                    fetch_thread = std::thread([t, iv, n, out]() {
                         FetchResult r = fetchTicker(t, iv, n, out);
                         {
                             std::lock_guard<std::mutex> lk(fetch_mtx);
                             fetch_status = r.message;
                         }
+                        if (r.success) fetch_wrote = true;
                         fetch_running = false;
-                    }).detach();
+                    });
                 }
                 if (disabled) ImGui::EndDisabled();
 
@@ -504,35 +553,28 @@ int main(int, char**)
             if (show_chart) {
                 ImGui::SetNextWindowSize(ImVec2(900, 560), ImGuiCond_FirstUseEver);
                 if (ImGui::Begin("Chart", &show_chart)) {
-                    ImGui::Text("Chart [%s] %s", ticker_buf, tf_buf);
+                    ImGui::Text("Chart [%s]", loadedPath.c_str());
                     if (!csvLoaded) {
-                        ImGui::Text("No chart data loaded.");
+                        ImGui::Text("No chart data loaded from %s", chartPath().c_str());
                     } else {
-                        std::vector<double> xs;
-                        std::vector<double> opens, highs, lows, closes;
-                        std::vector<std::pair<Time, Candlestick>> sorted_chart(csv.Chart.begin(), csv.Chart.end());
-                        std::sort(sorted_chart.begin(), sorted_chart.end(), [](const auto& a, const auto& b) {
-                            const Time& t1 = a.first;
-                            const Time& t2 = b.first;
-                            return std::tie(t1.year, t1.month, t1.day, t1.hour, t1.minute, t1.second) < std::tie(t2.year, t2.month, t2.day, t2.hour, t2.minute, t2.second);
-                        });
-                        for (const auto& [time, candle] : sorted_chart) {
-                            xs.push_back(TimeToUnixSeconds(time));
-                            opens.push_back(candle.open);
-                            highs.push_back(candle.high);
-                            lows.push_back(candle.low);
-                            closes.push_back(candle.close);
-                        }
+                        const auto& xs = series.xs;
+                        const auto& opens = series.opens;
+                        const auto& highs = series.highs;
+                        const auto& lows = series.lows;
+                        const auto& closes = series.closes;
                         if (xs.size() < 2) {
                             ImGui::Text("Not enough data to plot.");
                         } else {
                             ImVec2 avail = ImGui::GetContentRegionAvail();
-                            if (ImPlot::BeginPlot(ticker_buf, avail, ImPlotFlags_NoTitle | ImPlotFlags_Crosshairs)) {
+                            char plot_id[32];
+                            std::snprintf(plot_id, sizeof(plot_id), "##chart%d", seriesGen);
+                            if (ImPlot::BeginPlot(plot_id, avail, ImPlotFlags_NoTitle | ImPlotFlags_Crosshairs)) {
                                 ImPlot::SetupAxes("Time", "Price",
                                     ImPlotAxisFlags_None,
                                     ImPlotAxisFlags_None);
                                 ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
-                                ImPlot::SetupAxisLimits(ImAxis_X1, xs.front(), xs.back(), ImPlotCond_Once);
+                                double pad = (xs.back() - xs.front()) / (xs.size() - 1);
+                                ImPlot::SetupAxisLimits(ImAxis_X1, xs.front() - pad, xs.back() + pad, ImPlotCond_Once);
                                 ImPlot::SetupAxisLimits(ImAxis_Y1,
                                     *std::min_element(lows.begin(), lows.end()),
                                     *std::max_element(highs.begin(), highs.end()),
@@ -571,6 +613,10 @@ int main(int, char**)
 #ifdef __EMSCRIPTEN__
     EMSCRIPTEN_MAINLOOP_END;
 #endif
+
+    // Cleanup: wait for an in-flight fetch before tearing anything down.
+    if (fetch_thread.joinable()) fetch_thread.join();
+    curl_global_cleanup();
 
     // Cleanup
     // [If using SDL_MAIN_USE_CALLBACKS: all code below would likely be your SDL_AppQuit() function]

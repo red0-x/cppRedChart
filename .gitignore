@@ -2,6 +2,10 @@ red-chart-analysis/data/eu*
 red-chart-analysis/results/*
 red-chart-analysis/modules/*
 red-chart-analysis/build/redchart
+redchart/build/*
+!redchart/build/ReadMe.txt
+*.csv.tmp
 *.vscode*
 *.o
+*.d
 .claude/*

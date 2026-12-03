@@ -68,10 +68,23 @@
 >- Webhook functionality
 
 ## Build with 
+Needs g++ (C++17), make, pkg-config, SDL3, libcurl and OpenGL headers.
+
+```zsh
+# Fedora
+sudo dnf install gcc-c++ make pkgconf SDL3-devel libcurl-devel mesa-libGL-devel
+# Debian / Ubuntu (SDL3 needs 25.04+ or a source build)
+sudo apt install g++ make pkg-config libsdl3-dev libcurl4-openssl-dev libgl-dev
+```
+
 ```zsh
 red0-x@red:~$ git clone https://github.com/red0-x/cppRedChart.git && cd cppRedChart/redchart/
 
-red0-x@red:~$ make
+red0-x@red:~$ make -j
 
 red0-x@red:~$ ./build/redchart
 ```
+
+Other targets: `make test` runs the CSV loader tests, `make cli` builds the text menu as `build/redchart-cli`, `make clean`.
+
+CSV files are tab separated `Time Open High Low Close Volume` with UTC timestamps (`2025-04-15 04:56:00`). Header lines are skipped and bad rows are reported and skipped instead of crashing.
