@@ -1,4 +1,5 @@
 #include "handler.h"
+#include <cctype>
 
 // Utils 
 
@@ -119,51 +120,55 @@ bool CfgHandler::getBool(const std::string&ky, const bool&fallback) const{
 
 // Csv Handling
 
-void parseLine(const std::string& line, std::unordered_map<Time, Candlestick>& Chart, int&lines) {
+// Returns false (and leaves Chart untouched) when the row is malformed.
+bool parseLine(const std::string& line, std::unordered_map<Time, Candlestick>& Chart, int lines) {
     // yes i vibecoded this beacuse it works.
     //thank you mr. gpt :)
 
     std::istringstream iss(line);
 
-    // Parse date
-    std::string datetime;
-    iss >> datetime;  // 2025-04-15
-    std::istringstream dateStream(datetime);
-    std::string yearStr, monthStr, dayStr;
-    std::getline(dateStream, yearStr, '-');
-    std::getline(dateStream, monthStr, '-');
-    std::getline(dateStream, dayStr, '-');
-   
-    int year = saferStoi(yearStr, "year");
-    int month = saferStoi(monthStr, "month");
-    int day = saferStoi(dayStr, "day");
+    try {
+        // Parse date
+        std::string datetime;
+        iss >> datetime;  // 2025-04-15
+        std::istringstream dateStream(datetime);
+        std::string yearStr, monthStr, dayStr;
+        std::getline(dateStream, yearStr, '-');
+        std::getline(dateStream, monthStr, '-');
+        std::getline(dateStream, dayStr, '-');
 
-    // Parse time
-    std::string timeStr;
-    iss >> timeStr;  // 04:56:00
-    std::istringstream timeStream(timeStr);
-    std::string hourStr, minStr, secStr;
-    std::getline(timeStream, hourStr, ':');
-    std::getline(timeStream, minStr, ':');
-    std::getline(timeStream, secStr, ':');
+        int year = saferStoi(yearStr, "year");
+        int month = saferStoi(monthStr, "month");
+        int day = saferStoi(dayStr, "day");
 
-    int hour = saferStoi(hourStr, "hour");
-    int minute = saferStoi(minStr, "minute");
-    int second = saferStoi(secStr, "second");
+        // Parse time
+        std::string timeStr;
+        iss >> timeStr;  // 04:56:00
+        std::istringstream timeStream(timeStr);
+        std::string hourStr, minStr, secStr;
+        std::getline(timeStream, hourStr, ':');
+        std::getline(timeStream, minStr, ':');
+        std::getline(timeStream, secStr, ':');
 
-    // Parse OHLCV data
-    double open, high, low, close;
-    double volume; // Use double if needed
-    iss >> open >> high >> low >> close >> volume;
+        int hour = saferStoi(hourStr, "hour");
+        int minute = saferStoi(minStr, "minute");
+        int second = saferStoi(secStr, "second");
 
-    // Construct Time + Candlestick
-    Time t { year, month, day, hour, minute, second };
-    Candlestick c { open, high, low, close, volume };
+        // Parse OHLCV data
+        double open = 0, high = 0, low = 0, close = 0, volume = 0;
+        if (!(iss >> open >> high >> low >> close >> volume)) {
+            std::cerr << "#" << lines << " skipped: missing or non-numeric OHLCV: \"" << line << "\"\n";
+            return false;
+        }
 
-    // Insert into chart
-    std::cout << "#" << lines << " Parsed [O,M,D,Y]: " << "" << open << "|" << month  << "|" << day << "|" << year << "" << std::endl;
-    Chart[t] = c;
-
+        Time t { year, month, day, hour, minute, second };
+        Candlestick c { open, high, low, close, volume };
+        Chart[t] = c;
+        return true;
+    } catch (const std::exception&) {
+        std::cerr << "#" << lines << " skipped: bad date/time: \"" << line << "\"\n";
+        return false;
+    }
 }
 
 
@@ -175,18 +180,24 @@ bool CsvHandler::load(const std::string&csvPath){
         return false;
     }
 
-    std::string lnn; 
-    
-    std::getline(red0xx, lnn); // skip description line
-    std::getline(red0xx, lnn); // skip column header line
-    int lines = 0;
+    // Parse into a fresh map so switching files never merges old candles.
+    std::unordered_map<Time, Candlestick> fresh;
+    std::string lnn;
+    int lines = 0, skipped = 0;
     while(std::getline(red0xx, lnn)){
+        if (!lnn.empty() && lnn.back() == '\r') lnn.pop_back();
         if (lnn.empty()) continue;
         lines += 1;
-        parseLine(lnn, Chart, lines);
+        // Header and description lines do not start with a digit (data rows
+        // start with the year), so skip them by content, not by position.
+        if (!std::isdigit(static_cast<unsigned char>(lnn[0]))) continue;
+        if (!parseLine(lnn, fresh, lines)) skipped += 1;
     };
-    std::cout << std::endl << "Successfully parsed CSV to hashmap!" << std::endl;
     red0xx.close();
-    return true; 
-}
 
+    Chart.swap(fresh);
+    std::cout << "Parsed " << Chart.size() << " candles from " << csvPath;
+    if (skipped) std::cout << " (" << skipped << " bad rows skipped)";
+    std::cout << std::endl;
+    return true;
+}
